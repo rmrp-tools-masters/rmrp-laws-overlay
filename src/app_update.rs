@@ -6,13 +6,14 @@ use std::sync::{Arc, Mutex};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
-pub const GITHUB_REPO: &str = "9870671766zy-wq/rmrp-laws-overlay";
+pub const GITHUB_REPO: &str = "rmrp-tools-masters/rmrp-laws-overlay";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone)]
 pub struct ReleaseInfo {
     pub version: String,
+    #[allow(dead_code)]
     pub tag: String,
     pub html_url: String,
     pub notes: String,
