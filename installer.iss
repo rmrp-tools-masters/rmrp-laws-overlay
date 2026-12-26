@@ -1,7 +1,7 @@
 ; Inno Setup 6 script for RMRP Laws Overlay (Законы и правила проекта РМРП)
 #define MyAppName "RMRP Laws"
 #define MyAppNameRu "RMRP Законы и правила"
-#define MyAppVersion "1.3.0"
+#define MyAppVersion "1.3.1"
 #define MyAppPublisher "RMRP Community Tool"
 #define MyAppExeName "RMRP-Laws.exe"
 
