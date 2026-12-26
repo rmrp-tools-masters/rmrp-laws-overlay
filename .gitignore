@@ -1,0 +1,8 @@
+/target/
+/dist/
+/RMRP-Laws.exe
+*.old.exe
+*.prev_*.exe
+config.json
+__pycache__/
+*.pyc
