@@ -22,7 +22,7 @@
 > Для работы поверх игры используйте режим **«Оконный без рамки»**.
 
 ## Установка
-Скачайте последний релиз в разделе [Releases](https://github.com/9870671766zy-wq/rmrp-laws-overlay/releases/latest):
+Скачайте последний релиз в разделе [Releases](https://github.com/rmrp-tools-masters/rmrp-laws-overlay/releases/latest):
 - **`RMRP-Laws-Setup.exe`** — установщик (ярлыки, опциональный автозапуск, деинсталлятор, без прав администратора)
 - **`RMRP-Laws.exe`** — единый портативный файл (все законы и правила вшиты внутрь)
 
