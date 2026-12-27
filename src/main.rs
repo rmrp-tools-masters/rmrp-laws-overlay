@@ -1,12 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app_update;
+mod calculator;
 mod config;
 mod laws;
 mod updater;
 mod win32;
 
 use app_update::{AppUpdateState, CURRENT_VERSION};
+use calculator::{
+    build_entry, compute_summary, format_reason_text, format_rub, format_years, is_calculable_doc,
+    search_calculable, CalcEntry,
+};
 
 use config::{AppConfig, AppMode, AppTheme, Bookmark, KeyBind};
 use eframe::egui::{
@@ -115,6 +120,7 @@ const ERR_RED: Color32 = Color32::from_rgb(248, 130, 130);
 enum ActiveView {
     Browse,
     Favorites,
+    Calculator,
     Settings,
     AllLawsMenu,
 }
@@ -139,6 +145,7 @@ enum CardAction {
     Open,
     ToggleStar,
     CopyTemplate,
+    ToggleCalc,
 }
 
 struct RmrpOverlayApp {
@@ -172,6 +179,12 @@ struct RmrpOverlayApp {
     update_state: Arc<Mutex<UpdateState>>,
     app_update_state: Arc<Mutex<AppUpdateState>>,
     startup_update_checked: bool,
+
+    // Gosnik sentence calculator
+    calc_entries: Vec<CalcEntry>,
+    calc_search: String,
+    calc_cap_15: bool,
+    calc_full_style: bool,
 
     // Window sync throttle
     last_pos_save: Instant,
@@ -292,6 +305,10 @@ impl RmrpOverlayApp {
             update_state: Arc::new(Mutex::new(UpdateState::default())),
             app_update_state: Arc::new(Mutex::new(AppUpdateState::default())),
             startup_update_checked: false,
+            calc_entries: Vec::new(),
+            calc_search: String::new(),
+            calc_cap_15: true,
+            calc_full_style: false,
             last_pos_save: Instant::now(),
             last_geometry,
         }
@@ -325,7 +342,9 @@ impl RmrpOverlayApp {
             AppMode::Gos => self.laws_db.laws.iter().position(|l| l.id == "uk").or(Some(0)),
             AppMode::Admin => self.rules_db.laws.iter().position(|l| l.id == "main").or(Some(0)),
         };
-        if self.view == ActiveView::AllLawsMenu {
+        if self.view == ActiveView::AllLawsMenu
+            || (mode == AppMode::Admin && self.view == ActiveView::Calculator)
+        {
             self.view = ActiveView::Browse;
         }
         let msg = match mode {
@@ -817,6 +836,7 @@ impl eframe::App for RmrpOverlayApp {
                                 ActiveView::Settings => self.render_settings(ui, ctx, pal),
                                 ActiveView::AllLawsMenu => self.render_all_laws_menu(ui, pal),
                                 ActiveView::Favorites => self.render_favorites(ui, pal),
+                                ActiveView::Calculator => self.render_calculator(ui, pal),
                                 ActiveView::Browse => self.render_browse(ui, pal),
                             });
                     },
@@ -892,8 +912,36 @@ impl eframe::App for RmrpOverlayApp {
 }
 
 impl RmrpOverlayApp {
+    fn is_in_calc(&self, doc_id: &str, article_num: &str) -> bool {
+        self.calc_entries
+            .iter()
+            .any(|e| e.doc_id == doc_id && e.article_num == article_num)
+    }
+
+    fn toggle_calc_entry(&mut self, doc_idx: usize, item_idx: usize) {
+        let entry = {
+            let doc = &self.laws_db.laws[doc_idx];
+            let item = &doc.items[item_idx];
+            build_entry(doc, item)
+        };
+        if let Some(pos) = self
+            .calc_entries
+            .iter()
+            .position(|e| e.doc_id == entry.doc_id && e.article_num == entry.article_num)
+        {
+            let removed = self.calc_entries.remove(pos);
+            self.toast(format!("Убрано: {}", removed.short_label()));
+        } else {
+            let lbl = entry.short_label();
+            let summary = entry.active().summary();
+            self.calc_entries.push(entry);
+            self.toast(format!("+ {} ({})", lbl, summary));
+        }
+    }
+
     fn render_quick_tabs(&mut self, ui: &mut egui::Ui, pal: Palette) {
         let fav_count = self.cfg.bookmarks_for(self.cfg.mode).len();
+        let calc_count = self.calc_entries.len();
         let pinned: &[(&str, &str)] = match self.cfg.mode {
             AppMode::Gos => &[
                 ("uk", "УК"),
@@ -902,7 +950,6 @@ impl RmrpOverlayApp {
                 ("koap", "КоАП"),
                 ("pk", "ПК"),
                 ("constitution", "КРФ"),
-                ("tk", "ТК"),
             ],
             AppMode::Admin => &[
                 ("main", "Проект"),
@@ -932,6 +979,21 @@ impl RmrpOverlayApp {
                             ActiveView::Favorites
                         };
                         self.selected_article = None;
+                    }
+                    if self.cfg.mode == AppMode::Gos {
+                        let calc_label = if calc_count > 0 {
+                            format!("Срок{}", calc_count)
+                        } else {
+                            "Срок".into()
+                        };
+                        if tab_pill(ui, pal, &calc_label, self.view == ActiveView::Calculator) {
+                            self.view = if self.view == ActiveView::Calculator {
+                                ActiveView::Browse
+                            } else {
+                                ActiveView::Calculator
+                            };
+                            self.selected_article = None;
+                        }
                     }
                     for &(id, label) in pinned {
                         if let Some(idx) = self.active_db().laws.iter().position(|l| l.id == id) {
@@ -1038,6 +1100,7 @@ impl RmrpOverlayApp {
             let mut open_req: Option<(usize, usize)> = None;
             let mut star_req: Option<Bookmark> = None;
             let mut copy_req: Option<String> = None;
+            let mut calc_req: Option<(usize, usize)> = None;
 
             ScrollArea::vertical()
                 .id_salt(("search_results_scroll", mode as u8))
@@ -1072,6 +1135,14 @@ impl RmrpOverlayApp {
                         let item = &doc.items[hit.item_idx];
                         let preview = make_snippet(&item.body, &self.search_query, 125);
                         let starred = self.cfg.is_bookmarked(mode, &doc.id, &item.header);
+                        let calc_state = if !is_admin
+                            && item.kind == "article"
+                            && is_calculable_doc(&doc.id)
+                        {
+                            Some(self.is_in_calc(&doc.id, &item.number))
+                        } else {
+                            None
+                        };
                         let badge = if self.search_scope_all {
                             Some(doc.short_name.as_str())
                         } else {
@@ -1084,6 +1155,7 @@ impl RmrpOverlayApp {
                             item,
                             &preview,
                             starred,
+                            calc_state,
                             op,
                             fs,
                             ("sr", hit.law_idx, hit.item_idx),
@@ -1099,13 +1171,22 @@ impl RmrpOverlayApp {
                             CardAction::CopyTemplate => {
                                 copy_req = Some(format_copy_template(is_admin, doc, item));
                             }
+                            CardAction::ToggleCalc => {
+                                calc_req = Some((hit.law_idx, hit.item_idx));
+                            }
                             CardAction::None => {}
                         }
                         ui.add_space(4.0);
                     }
                 });
 
-            self.apply_card_actions(ctx_copy_placeholder(ui), open_req, star_req, copy_req);
+            self.apply_card_actions(
+                ctx_copy_placeholder(ui),
+                open_req,
+                star_req,
+                copy_req,
+                calc_req,
+            );
             return;
         }
 
@@ -1169,6 +1250,7 @@ impl RmrpOverlayApp {
         let mut open_req: Option<(usize, usize)> = None;
         let mut star_req: Option<Bookmark> = None;
         let mut copy_req: Option<String> = None;
+        let mut calc_req: Option<(usize, usize)> = None;
 
         ScrollArea::vertical()
             .id_salt(("law_items_scroll", mode as u8, law_idx))
@@ -1193,6 +1275,14 @@ impl RmrpOverlayApp {
                     }
                     let preview = make_snippet(&item.body, "", 115);
                     let starred = self.cfg.is_bookmarked(mode, &doc_id, &item.header);
+                    let calc_state = if !is_admin
+                        && item.kind == "article"
+                        && is_calculable_doc(&doc_id)
+                    {
+                        Some(self.is_in_calc(&doc_id, &item.number))
+                    } else {
+                        None
+                    };
                     if is_hdr {
                         ui.add_space(4.0);
                     }
@@ -1203,6 +1293,7 @@ impl RmrpOverlayApp {
                         item,
                         &preview,
                         starred,
+                        calc_state,
                         op,
                         fs,
                         ("it", law_idx, item_idx),
@@ -1218,13 +1309,22 @@ impl RmrpOverlayApp {
                         CardAction::CopyTemplate => {
                             copy_req = Some(format_copy_template(is_admin, doc, item));
                         }
+                        CardAction::ToggleCalc => {
+                            calc_req = Some((law_idx, item_idx));
+                        }
                         CardAction::None => {}
                     }
                     ui.add_space(4.0);
                 }
             });
 
-        self.apply_card_actions(ctx_copy_placeholder(ui), open_req, star_req, copy_req);
+        self.apply_card_actions(
+            ctx_copy_placeholder(ui),
+            open_req,
+            star_req,
+            copy_req,
+            calc_req,
+        );
     }
 
     fn apply_card_actions(
@@ -1233,9 +1333,13 @@ impl RmrpOverlayApp {
         open_req: Option<(usize, usize)>,
         star_req: Option<Bookmark>,
         copy_req: Option<String>,
+        calc_req: Option<(usize, usize)>,
     ) {
         if let Some(target) = open_req {
             self.selected_article = Some(target);
+        }
+        if let Some((di, ii)) = calc_req {
+            self.toggle_calc_entry(di, ii);
         }
         if let Some(bm) = star_req {
             let added = self.cfg.toggle_bookmark(self.cfg.mode, bm);
@@ -1300,6 +1404,7 @@ impl RmrpOverlayApp {
         let mut open_req: Option<(usize, usize)> = None;
         let mut star_req: Option<Bookmark> = None;
         let mut copy_req: Option<String> = None;
+        let mut calc_req: Option<(usize, usize)> = None;
 
         ScrollArea::vertical()
             .id_salt(("fav_scroll", mode as u8))
@@ -1324,6 +1429,14 @@ impl RmrpOverlayApp {
                         });
                     if let Some((di, doc, ii, item)) = found {
                         let preview = make_snippet(&item.body, "", 115);
+                        let calc_state = if !is_admin
+                            && item.kind == "article"
+                            && is_calculable_doc(&doc.id)
+                        {
+                            Some(self.is_in_calc(&doc.id, &item.number))
+                        } else {
+                            None
+                        };
                         match article_card(
                             ui,
                             pal,
@@ -1331,6 +1444,7 @@ impl RmrpOverlayApp {
                             item,
                             &preview,
                             true,
+                            calc_state,
                             op,
                             fs,
                             ("fv", bi, ii),
@@ -1340,6 +1454,7 @@ impl RmrpOverlayApp {
                             CardAction::CopyTemplate => {
                                 copy_req = Some(format_copy_template(is_admin, doc, item));
                             }
+                            CardAction::ToggleCalc => calc_req = Some((di, ii)),
                             CardAction::None => {}
                         }
                         ui.add_space(4.0);
@@ -1347,7 +1462,444 @@ impl RmrpOverlayApp {
                 }
             });
 
-        self.apply_card_actions(ctx_copy_placeholder(ui), open_req, star_req, copy_req);
+        self.apply_card_actions(
+            ctx_copy_placeholder(ui),
+            open_req,
+            star_req,
+            copy_req,
+            calc_req,
+        );
+    }
+
+    fn render_calculator(&mut self, ui: &mut egui::Ui, pal: Palette) {
+        self.render_quick_tabs(ui, pal);
+        ui.add_space(6.0);
+
+        let op = self.cfg.bg_opacity;
+        let fs = self.cfg.font_size;
+        let summary = compute_summary(&self.calc_entries, self.calc_cap_15);
+        let mut reason_text = format_reason_text(&self.calc_entries, self.calc_full_style);
+
+        // === TOP SUMMARY CARD ===
+        Frame::new()
+            .fill(pal.card(op))
+            .corner_radius(CornerRadius::same(10))
+            .stroke(Stroke::new(1.0_f32, pal.border_accent))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let main_term = if self.calc_entries.is_empty() {
+                        "0 лет".to_string()
+                    } else if summary.total_years > 0 {
+                        format_years(summary.total_years)
+                    } else if summary.arrest_days_only > 0 {
+                        format!("{} сут.", summary.arrest_days_only)
+                    } else if summary.fine_max > 0 {
+                        "Штраф".to_string()
+                    } else {
+                        "0 лет".to_string()
+                    };
+                    ui.label(
+                        RichText::new(main_term)
+                            .size(20.0)
+                            .strong()
+                            .color(pal.accent),
+                    );
+                    if summary.capped_by_30_2 {
+                        ui.label(
+                            RichText::new(format!("(из {} • ст. 30.2)", summary.raw_years))
+                                .size(10.5)
+                                .color(GHOST_TEXT),
+                        );
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        if summary.max_stars > 0 {
+                            ui.label(
+                                RichText::new("★".repeat(summary.max_stars as usize))
+                                    .size(12.0)
+                                    .color(STAR_ACTIVE),
+                            );
+                        }
+                        if summary.fine_max > 0 {
+                            let f_txt = if summary.fine_min == summary.fine_max {
+                                format!("{} ₽", format_rub(summary.fine_max))
+                            } else {
+                                format!(
+                                    "{}–{} ₽",
+                                    format_rub(summary.fine_min),
+                                    format_rub(summary.fine_max)
+                                )
+                            };
+                            Frame::new()
+                                .fill(pal.accent_soft)
+                                .corner_radius(CornerRadius::same(5))
+                                .inner_margin(Margin::symmetric(5, 1))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(f_txt).size(10.5).color(pal.text_main),
+                                    );
+                                });
+                        }
+                    });
+                });
+
+                if summary.koap_arrest_converted || summary.license_revoke {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if summary.koap_arrest_converted {
+                            ui.label(
+                                RichText::new("+1 год за арест КоАП (ст. 30.4 УК)")
+                                    .size(10.0)
+                                    .color(pal.text_muted),
+                            );
+                        }
+                        if summary.license_revoke {
+                            ui.label(
+                                RichText::new("• Лишение прав")
+                                    .size(10.0)
+                                    .color(GHOST_TEXT),
+                            );
+                        }
+                    });
+                }
+
+                ui.add_space(5.0);
+                // Generated text to write + copy button
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let text_w = (ui.available_width() - 80.0).max(120.0);
+                    ui.add_sized(
+                        Vec2::new(text_w, 26.0),
+                        egui::TextEdit::singleline(&mut reason_text)
+                            .hint_text(
+                                RichText::new("Выбери статьи ниже (напр. 31 УК, 38 УК, 39 УК)")
+                                    .color(pal.text_muted),
+                            )
+                            .text_color(pal.text_main)
+                            .background_color(pal.input())
+                            .margin(Margin::symmetric(8, 4))
+                            .interactive(true),
+                    );
+                    let copy_txt = format_reason_text(&self.calc_entries, self.calc_full_style);
+                    let can_copy = !copy_txt.is_empty();
+                    let c_btn = egui::Button::new(
+                        RichText::new("Копир.")
+                            .size(11.0)
+                            .strong()
+                            .color(if can_copy {
+                                Color32::WHITE
+                            } else {
+                                pal.text_muted
+                            }),
+                    )
+                    .fill(if can_copy {
+                        pal.accent_active
+                    } else {
+                        pal.accent_soft
+                    })
+                    .stroke(Stroke::new(1.0_f32, pal.border_accent))
+                    .corner_radius(CornerRadius::same(7))
+                    .min_size(Vec2::new(72.0, 26.0));
+                    if ui.add_enabled(can_copy, c_btn).clicked() {
+                        ui.ctx().copy_text(copy_txt.clone());
+                        self.toast(format!("Скопировано: {}", copy_txt));
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.checkbox(
+                        &mut self.calc_cap_15,
+                        RichText::new("Лимит 15 лет").size(10.5).color(pal.text_muted),
+                    );
+                    let style_lbl = if self.calc_full_style {
+                        "Полн."
+                    } else {
+                        "Коротко"
+                    };
+                    if small_pill_btn(
+                        ui,
+                        pal,
+                        style_lbl,
+                        "Переключить: «31 УК, 38 УК» / «ст. 31 УК РФ, ч.1 ст. 38 УК РФ»",
+                        self.calc_full_style,
+                    ) {
+                        self.calc_full_style = !self.calc_full_style;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if !self.calc_entries.is_empty()
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Очистить").size(10.5).color(ERR_RED),
+                                    )
+                                    .fill(Color32::TRANSPARENT),
+                                )
+                                .clicked()
+                        {
+                            self.calc_entries.clear();
+                            self.toast("Калькулятор очищен");
+                        }
+                    });
+                });
+            });
+
+        ui.add_space(6.0);
+
+        // === QUICK ADD SEARCH BAR ===
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            let sw = ui.available_width();
+            ui.add_sized(
+                Vec2::new(sw, 26.0),
+                egui::TextEdit::singleline(&mut self.calc_search)
+                    .hint_text(
+                        RichText::new("+ Добавить статью: 37, 38, 39, кража, 9.1...")
+                            .color(pal.text_muted),
+                    )
+                    .text_color(pal.text_main)
+                    .background_color(pal.input())
+                    .margin(Margin::symmetric(8, 4)),
+            );
+        });
+        ui.add_space(4.0);
+
+        let mut toggle_req: Option<(usize, usize)> = None;
+        let mut remove_idx: Option<usize> = None;
+
+        ScrollArea::vertical()
+            .id_salt("calc_list_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // Quick search results for adding articles inline
+                if !self.calc_search.trim().is_empty() {
+                    let matches = search_calculable(&self.laws_db, &self.calc_search, 16);
+                    if matches.is_empty() {
+                        ui.label(
+                            RichText::new("Нет подходящих статей УК / КоАП")
+                                .size(11.0)
+                                .color(pal.text_muted),
+                        );
+                    } else {
+                        for (di, ii, doc, item) in matches {
+                            let added = self.is_in_calc(&doc.id, &item.number);
+                            let temp = build_entry(doc, item);
+                            let tag = if doc.id == "uk" { "УК" } else { "КоАП" };
+                            let sum_txt = if temp.variants.len() > 1 {
+                                format!(
+                                    "{} – {}",
+                                    temp.variants[0].summary(),
+                                    temp.variants.last().unwrap().part_label
+                                )
+                            } else {
+                                temp.active().summary()
+                            };
+                            Frame::new()
+                                .fill(pal.card(op))
+                                .corner_radius(CornerRadius::same(7))
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if added {
+                                        pal.border_accent
+                                    } else {
+                                        pal.border_subtle
+                                    },
+                                ))
+                                .inner_margin(Margin::symmetric(8, 5))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        let left_w = (ui.available_width() - 32.0).max(80.0);
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(left_w, 0.0),
+                                            Layout::top_down(Align::Min),
+                                            |ui| {
+                                                ui.horizontal_wrapped(|ui| {
+                                                    Frame::new()
+                                                        .fill(pal.accent_active)
+                                                        .corner_radius(CornerRadius::same(4))
+                                                        .inner_margin(Margin::symmetric(4, 0))
+                                                        .show(ui, |ui| {
+                                                            ui.label(
+                                                                RichText::new(tag)
+                                                                    .size(9.5)
+                                                                    .strong()
+                                                                    .color(Color32::WHITE),
+                                                            );
+                                                        });
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{} {}",
+                                                            item.number, temp.title
+                                                        ))
+                                                        .size((fs - 1.0).max(10.5))
+                                                        .strong()
+                                                        .color(pal.text_main),
+                                                    );
+                                                });
+                                                ui.label(
+                                                    RichText::new(sum_txt)
+                                                        .size(10.0)
+                                                        .color(pal.text_muted),
+                                                );
+                                            },
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                let btn = egui::Button::new(
+                                                    RichText::new(if added { "✓" } else { "+" })
+                                                        .size(13.0)
+                                                        .strong()
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .fill(if added {
+                                                    pal.accent_active
+                                                } else {
+                                                    pal.accent_soft
+                                                })
+                                                .stroke(Stroke::new(1.0_f32, pal.border_accent))
+                                                .corner_radius(CornerRadius::same(6))
+                                                .min_size(Vec2::new(26.0, 24.0));
+                                                if ui.add(btn).clicked() {
+                                                    toggle_req = Some((di, ii));
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                            ui.add_space(3.0);
+                        }
+                    }
+                    return;
+                }
+
+                // Selected articles list
+                if self.calc_entries.is_empty() {
+                    ui.add_space(18.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("Пока ничего не добавлено")
+                                .size(fs)
+                                .color(pal.text_muted),
+                        );
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new("Вбей номер статьи выше или жми «+» на карточках УК / КоАП.")
+                                .size(11.0)
+                                .color(pal.text_muted),
+                        );
+                    });
+                    return;
+                }
+
+                ui.label(
+                    RichText::new(format!("Выбранные статьи ({}):", self.calc_entries.len()))
+                        .size(11.0)
+                        .color(pal.text_muted),
+                );
+                ui.add_space(3.0);
+
+                for idx in 0..self.calc_entries.len() {
+                    let entry = &mut self.calc_entries[idx];
+                    Frame::new()
+                        .fill(pal.card(op))
+                        .corner_radius(CornerRadius::same(8))
+                        .stroke(Stroke::new(1.0_f32, pal.border_subtle))
+                        .inner_margin(Margin::symmetric(9, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let lw = (ui.available_width() - 28.0).max(80.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(lw, 0.0),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
+                                            Frame::new()
+                                                .fill(pal.accent_active)
+                                                .corner_radius(CornerRadius::same(4))
+                                                .inner_margin(Margin::symmetric(4, 1))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        RichText::new(entry.short_label())
+                                                            .size(10.5)
+                                                            .strong()
+                                                            .color(Color32::WHITE),
+                                                    );
+                                                });
+                                            if entry.variants.len() > 1 {
+                                                for vi in 0..entry.variants.len() {
+                                                    let act = entry.selected_variant == vi;
+                                                    let lbl = &entry.variants[vi].part_label;
+                                                    let vb = egui::Button::new(
+                                                        RichText::new(lbl).size(9.8).color(
+                                                            if act {
+                                                                Color32::WHITE
+                                                            } else {
+                                                                pal.text_muted
+                                                            },
+                                                        ),
+                                                    )
+                                                    .fill(if act {
+                                                        pal.accent_active
+                                                    } else {
+                                                        pal.accent_soft
+                                                    })
+                                                    .corner_radius(CornerRadius::same(4))
+                                                    .min_size(Vec2::new(0.0, 17.0));
+                                                    if ui.add(vb).clicked() {
+                                                        entry.selected_variant = vi;
+                                                    }
+                                                }
+                                            }
+                                            ui.label(
+                                                RichText::new(entry.active().summary())
+                                                    .size(10.5)
+                                                    .color(pal.accent),
+                                            );
+                                        });
+                                        if !entry.title.is_empty() {
+                                            ui.label(
+                                                RichText::new(&entry.title)
+                                                    .size(10.2)
+                                                    .color(pal.text_muted),
+                                            );
+                                        }
+                                    },
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("×").size(13.5).color(ERR_RED),
+                                            )
+                                            .fill(Color32::TRANSPARENT)
+                                            .min_size(Vec2::new(22.0, 22.0)),
+                                        )
+                                        .on_hover_text("Убрать из расчёта")
+                                        .clicked()
+                                    {
+                                        remove_idx = Some(idx);
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(3.0);
+                }
+            });
+
+        if let Some((di, ii)) = toggle_req {
+            self.toggle_calc_entry(di, ii);
+        }
+        if let Some(idx) = remove_idx {
+            let removed = self.calc_entries.remove(idx);
+            self.toast(format!("Убрано: {}", removed.short_label()));
+        }
     }
 
     fn render_article_detail(
@@ -1429,6 +1981,19 @@ impl RmrpOverlayApp {
                 } else {
                     "Убрано из избранного"
                 });
+            }
+            if !is_admin && is_calculable_doc(&doc_id) {
+                let in_calc = self.is_in_calc(&doc_id, &item_num);
+                let calc_lbl = if in_calc { "✓ В сроке" } else { "+ Срок" };
+                if small_pill_btn(
+                    ui,
+                    pal,
+                    calc_lbl,
+                    "Добавить или убрать статью в калькуляторе срока",
+                    in_calc,
+                ) {
+                    self.toggle_calc_entry(law_idx, item_idx);
+                }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -2289,6 +2854,7 @@ fn article_card(
     item: &LawItem,
     preview: &str,
     starred: bool,
+    calc_state: Option<bool>,
     op: f32,
     fs: f32,
     id_salt: (&str, usize, usize),
@@ -2296,6 +2862,7 @@ fn article_card(
     let mut action = CardAction::None;
     let mut star_rect = Rect::NOTHING;
     let mut copy_rect = Rect::NOTHING;
+    let mut calc_rect = Rect::NOTHING;
 
     let frame_resp = Frame::new()
         .fill(pal.card(op))
@@ -2304,9 +2871,9 @@ fn article_card(
         .inner_margin(Margin::symmetric(10, 7))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            // Top row: badge + title + right quick buttons (Коп. & ★)
+            // Top row: badge + title + right quick buttons (+, Коп, ★)
             ui.horizontal(|ui| {
-                let right_reserve = 56.0;
+                let right_reserve = if calc_state.is_some() { 82.0 } else { 56.0 };
                 let left_w = (ui.available_width() - right_reserve).max(80.0);
                 ui.allocate_ui_with_layout(
                     Vec2::new(left_w, 0.0),
@@ -2369,6 +2936,40 @@ fn article_card(
                     if c_resp.clicked() {
                         action = CardAction::CopyTemplate;
                     }
+
+                    // Quick add/remove in sentence calculator (UK / KoAP)
+                    if let Some(added) = calc_state {
+                        let p_btn = egui::Button::new(
+                            RichText::new(if added { "✓" } else { "+" })
+                                .size(11.5)
+                                .strong()
+                                .color(if added { Color32::WHITE } else { pal.accent }),
+                        )
+                        .fill(if added {
+                            pal.accent_active
+                        } else {
+                            pal.accent_soft
+                        })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if added {
+                                pal.border_accent
+                            } else {
+                                pal.border_subtle
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(5))
+                        .min_size(Vec2::new(22.0, 19.0));
+                        let p_resp = ui.add(p_btn).on_hover_text(if added {
+                            "Убрать из калькулятора срока"
+                        } else {
+                            "Добавить в калькулятор срока"
+                        });
+                        calc_rect = p_resp.rect;
+                        if p_resp.clicked() {
+                            action = CardAction::ToggleCalc;
+                        }
+                    }
                 });
             });
 
@@ -2396,7 +2997,7 @@ fn article_card(
     if matches!(action, CardAction::None) && card_resp.clicked() {
         let on_btn = card_resp
             .interact_pointer_pos()
-            .map(|p| star_rect.contains(p) || copy_rect.contains(p))
+            .map(|p| star_rect.contains(p) || copy_rect.contains(p) || calc_rect.contains(p))
             .unwrap_or(false);
         if !on_btn {
             action = CardAction::Open;
